@@ -226,13 +226,15 @@ func sameLayout(a, b string) bool {
 // cannot say (the neighbour computation then starts from the first entry).
 func currentLayout() string {
 	if utils.CommandExists("mmsg") {
+		if out, err := exec.Command("mmsg", "get", "keyboardlayout").Output(); err == nil {
+			if layout, ok := mangoLayout(string(out)); ok {
+				return layout
+			}
+		}
 		if out, err := exec.Command("mmsg", "-k").Output(); err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
-				fields := strings.Fields(line)
-				for i, f := range fields {
-					if f == "kb_layout" && i+1 < len(fields) {
-						return fields[i+1]
-					}
+				if layout, ok := oldMangoLayout(line); ok {
+					return layout
 				}
 			}
 		}
@@ -320,7 +322,12 @@ func watch(layouts []string) {
 
 	if utils.CommandExists("mmsg") {
 		go func() {
-			cmd := exec.Command("mmsg", "-w")
+			// mango 0.19 streams one JSON object per change; older
+			// versions took -w and printed "kb_layout <code>" lines.
+			cmd := exec.Command("mmsg", "watch", "keyboardlayout")
+			if !mangoHasNewIPC() {
+				cmd = exec.Command("mmsg", "-w")
+			}
 			stdout, err := cmd.StdoutPipe()
 			if err != nil || cmd.Start() != nil {
 				return
@@ -328,11 +335,10 @@ func watch(layouts []string) {
 			defer cmd.Wait()
 			scanner := bufio.NewScanner(stdout)
 			for scanner.Scan() {
-				fields := strings.Fields(scanner.Text())
-				for i, f := range fields {
-					if f == "kb_layout" && i+1 < len(fields) {
-						lines <- fields[i+1]
-					}
+				if layout, ok := mangoLayout(scanner.Text()); ok {
+					lines <- layout
+				} else if layout, ok := oldMangoLayout(scanner.Text()); ok {
+					lines <- layout
 				}
 			}
 		}()
@@ -384,7 +390,7 @@ func setLayoutByCycling(name string, layouts []string) error {
 		if sameLayout(currentLayout(), name) {
 			return nil
 		}
-		if err := runQuiet("mmsg", "-d", "switch_keyboard_layout"); err != nil {
+		if err := mangoSwitchLayout(); err != nil {
 			return err
 		}
 		// The compositor applies the switch asynchronously; without this
@@ -396,4 +402,88 @@ func setLayoutByCycling(name string, layouts []string) error {
 		return nil
 	}
 	return fmt.Errorf("could not reach layout %q by cycling", name)
+}
+
+// mango 0.19 replaced mmsg's flags (-k, -w, -d) with words (get, watch,
+// dispatch). An old flag on the new mmsg still exits 0 and prints
+// {"error":"unknown command"}, so the exit status cannot tell the two apart:
+// ql read no layout at all, the bar fell back to the first one (always "EN"),
+// and every switch ended in "could not reach layout by cycling".
+func mangoHasNewIPC() bool {
+	out, err := exec.Command("mmsg", "get", "version").Output()
+	return err == nil && !strings.Contains(string(out), `"error"`)
+}
+
+func mangoSwitchLayout() error {
+	if mangoHasNewIPC() {
+		out, err := exec.Command("mmsg", "dispatch", "switch_keyboard_layout").CombinedOutput()
+		if err != nil || strings.Contains(string(out), `"error"`) {
+			return fmt.Errorf("mmsg: %s", strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	return runQuiet("mmsg", "-d", "switch_keyboard_layout")
+}
+
+// mangoLayout reads mango 0.19's {"layout":"English (US)"}. The new IPC
+// reports the xkb DESCRIPTION, not the code the config and every caller use,
+// so it is turned back into one.
+func mangoLayout(line string) (string, bool) {
+	var msg struct {
+		Layout string `json:"layout"`
+	}
+	if json.Unmarshal([]byte(line), &msg) != nil || msg.Layout == "" {
+		return "", false
+	}
+	return layoutCode(msg.Layout), true
+}
+
+// oldMangoLayout reads the pre-0.19 "… kb_layout <code>" lines.
+func oldMangoLayout(line string) (string, bool) {
+	fields := strings.Fields(line)
+	for i, f := range fields {
+		if f == "kb_layout" && i+1 < len(fields) {
+			return fields[i+1], true
+		}
+	}
+	return "", false
+}
+
+// xkbRules lists every layout and variant with its description — the names
+// xkbcommon, and so the compositor, reports.
+var xkbRules = "/usr/share/X11/xkb/rules/evdev.lst"
+
+// layoutCode maps an xkb description ("Bulgarian", "Bulgarian (new
+// phonetic)", "English (US)") to its layout code ("bg", "us"). Anything not
+// found comes back unchanged, so a compositor that already reports a code
+// keeps working.
+func layoutCode(desc string) string {
+	data, err := os.ReadFile(xkbRules)
+	if err != nil {
+		return desc
+	}
+	section := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		if name, ok := strings.CutPrefix(line, "! "); ok {
+			section = strings.TrimSpace(name)
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
+		switch section {
+		case "layout":
+			if rest == desc {
+				return fields[0]
+			}
+		case "variant":
+			// "  bas_phonetic    bg: Bulgarian (new phonetic)"
+			if code, d, ok := strings.Cut(rest, ": "); ok && d == desc {
+				return code
+			}
+		}
+	}
+	return desc
 }

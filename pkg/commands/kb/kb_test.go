@@ -63,3 +63,35 @@ func TestLayoutIndex(t *testing.T) {
 		t.Errorf("en (alias of us) is at %d, want 0", got)
 	}
 }
+
+// mango 0.19 reports the xkb description; everything downstream (the bar
+// label, next/prev, set by name) works in codes.
+func TestMangoLayoutMapsDescriptionsToCodes(t *testing.T) {
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "evdev.lst")
+	body := "! layout\n  us              English (US)\n  bg              Bulgarian\n\n! variant\n  bas_phonetic    bg: Bulgarian (new phonetic)\n"
+	if err := os.WriteFile(rules, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := xkbRules
+	xkbRules = rules
+	defer func() { xkbRules = old }()
+
+	for _, tc := range []struct{ line, want string }{
+		{`{"layout":"English (US)"}`, "us"},
+		{`{"layout":"Bulgarian"}`, "bg"},
+		{`{"layout":"Bulgarian (new phonetic)"}`, "bg"},
+		{`{"layout":"de"}`, "de"},
+	} {
+		got, ok := mangoLayout(tc.line)
+		if !ok || got != tc.want {
+			t.Errorf("mangoLayout(%s) = %q, %v; want %q", tc.line, got, ok, tc.want)
+		}
+	}
+	if _, ok := mangoLayout(`{"error":"unknown command"}`); ok {
+		t.Error("an mmsg error must not read as a layout")
+	}
+	if got, ok := oldMangoLayout("eDP-1 kb_layout bg"); !ok || got != "bg" {
+		t.Errorf("old format: %q, %v", got, ok)
+	}
+}
